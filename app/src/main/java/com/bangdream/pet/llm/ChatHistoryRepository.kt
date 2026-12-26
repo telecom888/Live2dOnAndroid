@@ -73,6 +73,7 @@ class ChatHistoryRepository internal constructor(
         ))
         val file = conversationFile(normalized.characterId, normalized.id)
             ?: throw IllegalArgumentException("Invalid conversation id")
+        check(!archiveFile(file).exists()) { "Conversation is archived" }
         val payload = JSONObject()
             .put("schemaVersion", SCHEMA_VERSION)
             .put("id", normalized.id)
@@ -119,6 +120,44 @@ class ChatHistoryRepository internal constructor(
             )
         )
         return true
+    }
+
+    private fun archiveFile(file: File) = File(File(file.parentFile, "archive"), file.name)
+
+    // Move the original file unchanged. Old readers only enumerate top-level JSON files.
+    @Synchronized
+    fun setArchived(characterId: String, conversationId: String, archived: Boolean) {
+        val file = requireNotNull(conversationFile(characterId, conversationId))
+        val archive = archiveFile(file)
+        val source = if (archived) file else archive
+        val target = if (archived) archive else file
+        check(source.isFile && !target.exists())
+        target.parentFile?.mkdirs()
+        Files.move(source.toPath(), target.toPath())
+        summaryCache.remove(source.absolutePath)
+        summaryCache.remove(target.absolutePath)
+        if (archived && readActiveIds()[characterId] == conversationId) {
+            setActiveConversation(characterId, null)
+        }
+    }
+
+    @Synchronized
+    fun archivedConversations(): List<ChatConversationSummary> =
+        File(root, "v2").listFiles().orEmpty().filter { it.isDirectory }.flatMap { dir ->
+            File(dir, "archive").listFiles().orEmpty().filter { it.isFile && it.extension == "json" }
+                .mapNotNull { file ->
+                    val payload = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return@mapNotNull null
+                    val id = payload.optString("characterId")
+                    if (safeCharacterId(id) != dir.name) return@mapNotNull null
+                    readConversation(file, id, payload)?.toSummary()
+                }
+        }.sortedByDescending { it.updatedAt }
+
+    @Synchronized
+    fun exportConversation(characterId: String, conversationId: String, output: java.io.OutputStream) {
+        val file = requireNotNull(conversationFile(characterId, conversationId))
+        check(file.isFile)
+        file.inputStream().use { it.copyTo(output) }
     }
 
     @Synchronized
@@ -204,9 +243,9 @@ class ChatHistoryRepository internal constructor(
         parseMessages(array, characterId)
     }.getOrNull()
 
-    private fun readConversation(file: File, expectedCharacterId: String): ChatConversation? = runCatching {
+    private fun readConversation(file: File, expectedCharacterId: String, parsed: JSONObject? = null): ChatConversation? = runCatching {
         if (!file.isFile) return@runCatching null
-        val payload = JSONObject(file.readText())
+        val payload = parsed ?: JSONObject(file.readText())
         if (payload.optInt("schemaVersion", 2) > SCHEMA_VERSION) return@runCatching null
         val characterId = payload.optString("characterId", expectedCharacterId)
         if (characterId != expectedCharacterId) return@runCatching null
@@ -264,6 +303,7 @@ class ChatHistoryRepository internal constructor(
                     }.orEmpty(),
                     incomplete = item.optBoolean("incomplete", false),
                     continuationRoute = LlmReplyRoute.fromJson(item.optJSONObject("continuationRoute")),
+                    recollection = Recollection.fromJson(item.optJSONObject("recollection")),
                     requestHistory = item.optJSONArray("requestHistory")?.let { turns ->
                         buildList {
                             for (i in 0 until turns.length()) {
@@ -294,6 +334,7 @@ class ChatHistoryRepository internal constructor(
                     .put("segments", JSONArray(message.segments))
                     .put("incomplete", message.incomplete)
                     .put("continuationRoute", message.continuationRoute?.toJson())
+                    .put("recollection", message.recollection?.toJson())
                     .put("requestHistory", JSONArray().apply {
                         message.requestHistory.forEach { turn ->
                             put(JSONObject().put("role", turn.role).put("content", turn.content))

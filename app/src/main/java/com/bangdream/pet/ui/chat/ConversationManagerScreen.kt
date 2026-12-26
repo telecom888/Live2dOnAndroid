@@ -37,6 +37,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddComment
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Compress
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.verticalScroll
+import com.bangdream.pet.llm.ChatCompression
+import com.bangdream.pet.llm.llmErrorText
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -126,6 +136,20 @@ fun ConversationManagerScreen(
     val viewModel: Live2DChatViewModel = viewModel()
     val state by viewModel.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var exportCharacter by rememberSaveable { mutableStateOf("") }
+    var exportId by rememberSaveable { mutableStateOf("") }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null && exportId.isNotBlank()) {
+            val characterId = exportCharacter
+            val id = exportId
+            scope.launch {
+                val ok = viewModel.exportConversation(characterId, id, uri)
+                Toast.makeText(context, I18n.t(if (ok) "chat_export_done" else "chat_export_failed"), Toast.LENGTH_SHORT).show()
+            }
+        }
+        exportId = ""
+    }
     var selectedCharacter by remember { mutableStateOf<ModelChoice?>(null) }
     var openConversationId by remember { mutableStateOf<String?>(null) }
     var showCharacterSettings by remember { mutableStateOf(false) }
@@ -196,6 +220,17 @@ fun ConversationManagerScreen(
                 character = character!!,
                 viewModel = viewModel,
                 onBack = { selectedCharacter = null },
+                onExport = { conversation ->
+                    exportCharacter = conversation.characterId
+                    exportId = conversation.id
+                    val name = conversation.title.take(48).replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "_")
+                    try {
+                        exportPicker.launch(name.ifBlank { "chat" } + ".json")
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        exportId = ""
+                        Toast.makeText(context, I18n.t("chat_export_failed"), Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onOpen = { id ->
                     viewModel.selectConversation(character.characterId, id)
                     openConversationId = id
@@ -312,14 +347,23 @@ private fun ConversationListScreen(
     viewModel: Live2DChatViewModel,
     onBack: () -> Unit,
     onOpen: (String) -> Unit,
+    onExport: (ChatConversationSummary) -> Unit,
     onNew: () -> Unit,
     onCharacterSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var detailConversation by remember { mutableStateOf<ChatConversationSummary?>(null) }
     var actionConversation by remember { mutableStateOf<ChatConversationSummary?>(null) }
+    var pendingArchive by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.isHistoryLoading, pendingArchive) {
+        val id = pendingArchive ?: return@LaunchedEffect
+        if (!state.isHistoryLoading) {
+            val ok = state.conversations.none { it.id == id }
+            Toast.makeText(context, I18n.t(if (ok) "chat_archived" else "chat_archive_failed"), Toast.LENGTH_SHORT).show()
+            pendingArchive = null
+        }
+    }
     var pendingDelete by remember { mutableStateOf<ChatConversationSummary?>(null) }
     var stats by remember { mutableStateOf<Live2DChatViewModel.ConversationStats?>(null) }
     var filter by remember { mutableStateOf("") }
@@ -490,12 +534,29 @@ private fun ConversationListScreen(
             onDismissRequest = { actionConversation = null },
             title = { Text(I18n.t("chat_conversation_actions")) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         conversation.title.ifBlank { I18n.t("chat_untitled_conversation") },
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                    DropdownMenuItem(
+                        text = { Text(I18n.t("chat_export_json")) },
+                        leadingIcon = { Icon(Icons.Outlined.FileDownload, null) },
+                        onClick = {
+                            actionConversation = null
+                            onExport(conversation)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(I18n.t("chat_archive")) },
+                        leadingIcon = { Icon(Icons.Outlined.Archive, null) },
+                        onClick = {
+                            actionConversation = null
+                            pendingArchive = conversation.id
+                            viewModel.archiveConversation(character.characterId, conversation.id)
+                        },
                     )
                     Text(
                         I18n.t("chat_load_memory_desc", character.characterName),
@@ -563,6 +624,9 @@ private fun ConversationDetailScreen(
     var searchResults by remember { mutableStateOf<List<ChatTextSearch.MessageMatch>>(emptyList()) }
     var scrollTarget by remember { mutableStateOf<String?>(null) }
     var renameDialog by remember { mutableStateOf(false) }
+    var manage by remember(state.conversationId) { mutableStateOf(false) }
+    var showDiary by remember(state.conversationId) { mutableStateOf(false) }
+    val diary = state.messages.lastOrNull { it.recollection != null }?.recollection
     var renameDraft by remember { mutableStateOf("") }
     var timeMenuExpanded by remember { mutableStateOf(false) }
     val input = remember { mutableStateOf("") }
@@ -575,10 +639,7 @@ private fun ConversationDetailScreen(
     val llmSettings = rememberActiveLlmSettings()
     val contextTokens = llmSettings.contextTokens
     val usedTokens = remember(state.messages) {
-        state.messages.sumOf { message ->
-            if (message.requestHistory.isEmpty()) ChatTextSearch.estimateTokens(message.content)
-            else message.requestHistory.sumOf { ChatTextSearch.estimateTokens(it.content) }
-        }
+        ChatCompression.tokens(ChatCompression.requestMessages(state.messages))
     }
     val usageRatio = (usedTokens.toFloat() / contextTokens.toFloat()).coerceIn(0f, 1f)
     val imageInputEnabled = llmSettings.imageInputEnabled
@@ -658,10 +719,9 @@ private fun ConversationDetailScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = {
-                    renameDraft = state.conversationTitle
-                    renameDialog = true
-                }) { Text(I18n.t("chat_rename_short"), style = MaterialTheme.typography.labelLarge) }
+                IconButton(onClick = { manage = true }, enabled = !state.isHistoryLoading) {
+                    Icon(Icons.Outlined.MoreVert, contentDescription = I18n.t("chat_conversation_actions"))
+                }
                 IconButton(onClick = { searchMode = true }) {
                     Icon(Icons.Outlined.Search, contentDescription = I18n.t("chat_search"))
                 }
@@ -862,6 +922,66 @@ private fun ConversationDetailScreen(
     }
 
     ContinuationModelDialog(state, viewModel, character)
+    if (manage) {
+        AlertDialog(
+            onDismissRequest = { manage = false },
+            title = { Text(I18n.t("chat_conversation_actions")) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    DropdownMenuItem(
+                        text = { Text(I18n.t("chat_rename_conversation")) },
+                        leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                        enabled = !state.isGenerating && state.conversationId != null,
+                        onClick = {
+                            manage = false
+                            renameDraft = state.conversationTitle
+                            renameDialog = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(I18n.t("chat_recollection")) },
+                        leadingIcon = { Icon(Icons.Outlined.MenuBook, null) },
+                        enabled = diary != null,
+                        onClick = { manage = false; showDiary = true },
+                    )
+                    val canCompress = ChatCompression.boundary(state.messages) >= 0
+                    DropdownMenuItem(
+                        text = { Text(I18n.t("chat_compress")) },
+                        leadingIcon = { Icon(Icons.Outlined.Compress, null) },
+                        enabled = canCompress && !state.isGenerating && llmSettings.isConfigured,
+                        onClick = { manage = false; viewModel.compress(character) },
+                    )
+                    Text(
+                        I18n.t(if (canCompress) "chat_compress_hint" else "chat_compress_empty"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { manage = false }) { Text(I18n.t("cancel")) } },
+        )
+    }
+    if (state.isCompressing) {
+        AlertDialog(
+            onDismissRequest = viewModel::stop,
+            title = { Text(I18n.t("chat_compressing")) },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            confirmButton = { TextButton(onClick = viewModel::stop) { Text(I18n.t("cancel")) } },
+        )
+    } else if (state.compressionError != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissCompression,
+            title = { Text(I18n.t("chat_compress_failed")) },
+            text = { Text(llmErrorText(state.compressionError), Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = viewModel::dismissCompression) { Text(I18n.t("chat_dismiss")) } },
+        )
+    } else if ((showDiary || state.showRecollection) && diary != null) {
+        RecollectionDialog(diary) {
+            showDiary = false
+            viewModel.dismissCompression()
+        }
+    }
     if (renameDialog) {
         AlertDialog(
             onDismissRequest = { renameDialog = false },

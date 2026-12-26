@@ -145,6 +145,8 @@ import com.bangdream.pet.ui.SampledImageDecoder
 import com.bangdream.pet.ui.chat.PickedImage
 import com.bangdream.pet.ui.chat.PickedImageThumb
 import com.bangdream.pet.ui.chat.LineChatBackground
+import com.bangdream.pet.ui.chat.RecollectionDialog
+import androidx.compose.material3.HorizontalDivider
 import com.bangdream.pet.ui.chat.contentUriToImageDataUrl
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -769,6 +771,9 @@ internal fun ChatMessageList(
     var editDraft by remember { mutableStateOf("") }
     var keepImages by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
+    val checkpoint = messages.lastOrNull { it.recollection != null }
+    var showDiary by remember(checkpoint?.id) { mutableStateOf(false) }
+    if (showDiary) checkpoint?.recollection?.let { RecollectionDialog(it) { showDiary = false } }
     val stream by streaming.collectAsStateWithLifecycle()
     val hasStreamContent by remember(streaming, showReasoning) {
         derivedStateOf { stream.text.isNotBlank() || (showReasoning && stream.reasoning.isNotBlank()) }
@@ -787,7 +792,7 @@ internal fun ChatMessageList(
             consumedJump = true
         }
     }
-    LaunchedEffect(itemCount, messages.lastOrNull()?.id, revealingReplyId, revealedSegmentCount) {
+    LaunchedEffect(itemCount, messages.lastOrNull()?.id, revealingReplyId, revealedSegmentCount, checkpoint?.id) {
         val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         val wasNearBottom = shouldFollowNewChatContent(previousItemCount, lastVisibleIndex)
         previousItemCount = itemCount
@@ -888,6 +893,20 @@ internal fun ChatMessageList(
                                     maxBubbleWidth = bubbleMaxWidth,
                                 )
                             }
+                        }
+                    }
+                    if (message.id == checkpoint?.id) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { showDiary = true }.padding(horizontal = 20.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            HorizontalDivider(Modifier.weight(1f))
+                            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                Text(I18n.t("chat_compressed"), Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelMedium)
+                            }
+                            HorizontalDivider(Modifier.weight(1f))
                         }
                     }
                 }

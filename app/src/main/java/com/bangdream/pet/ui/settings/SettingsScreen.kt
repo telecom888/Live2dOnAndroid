@@ -81,6 +81,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
+import com.bangdream.pet.data.DataRepository
+import com.bangdream.pet.llm.ChatConversationSummary
+import com.bangdream.pet.llm.ChatHistoryRepository
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.setValue
@@ -212,6 +217,7 @@ internal fun SettingsScreen(
                 SettingsDetail.VOICE -> VoicePage(selectedModel = selectedModel, topInset = topInset, onBack = { route = null })
                 SettingsDetail.LLM -> LlmSettingsScreen(onBack = { route = null }, topInsetOverride = topInset)
                 SettingsDetail.PERSONALIZATION -> PersonalizationPage(topInset = topInset, onBack = { route = null })
+                SettingsDetail.ARCHIVE -> ArchivePage(topInset = topInset, onBack = { route = null })
                 null -> SettingsHomeList(
                     themeSettings = themeSettings,
                     onThemeSettingsChanged = onThemeSettingsChanged,
@@ -1420,7 +1426,7 @@ private fun BuiltinVoiceCard(selectedModel: ModelChoice?) {
 
 // ==================== 设置页重排：路由 / 行组件 / 详情子页 ====================
 
-private enum class SettingsDetail { WALLPAPER, INTERACTION, RENDER, VOICE, LLM, PERSONALIZATION }
+private enum class SettingsDetail { WALLPAPER, INTERACTION, RENDER, VOICE, LLM, PERSONALIZATION, ARCHIVE }
 
 @Composable
 private fun SettingsHomeList(
@@ -1442,6 +1448,17 @@ private fun SettingsHomeList(
         item(key = "language") { AppLanguageCard() }
         item(key = "section_chat_ai") { SettingsSectionHeader(I18n.t("settings_section_chat_ai")) }
         item(key = "llm") { LlmSettingsEntryCard(onOpen = { onOpenDetail(SettingsDetail.LLM) }) }
+        item(key = "archive") {
+            SettingsSectionCard {
+                SettingsRowBase(
+                    title = I18n.t("chat_archive_title"),
+                    subtitle = I18n.t("chat_archive_desc"),
+                    onClick = { onOpenDetail(SettingsDetail.ARCHIVE) },
+                    divider = false,
+                    trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null) },
+                )
+            }
+        }
         item(key = "personalization") {
             SettingsSectionCard {
                 SettingsRowBase(
@@ -1844,6 +1861,50 @@ private fun SettingsDetailPage(
             },
             colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent),
         )
+    }
+}
+
+@Composable
+private fun ArchivePage(topInset: Dp, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val history = remember { ChatHistoryRepository(context) }
+    val scope = rememberCoroutineScope()
+    var entries by remember { mutableStateOf<List<ChatConversationSummary>?>(null) }
+    var names by remember { mutableStateOf(emptyMap<String, String>()) }
+    var restoring by remember { mutableStateOf(false) }
+    LaunchedEffect(history) {
+        names = withContext(Dispatchers.IO) {
+            runCatching { DataRepository(context).load().characters.mapValues { it.value.display } }.getOrDefault(emptyMap())
+        }
+        entries = withContext(Dispatchers.IO) { history.archivedConversations() }
+    }
+    SettingsDetailPage(title = I18n.t("chat_archive_title"), topInset = topInset, onBack = onBack) {
+        if (entries == null) item { CircularProgressIndicator() }
+        else if (entries.isNullOrEmpty()) item { Text(I18n.t("chat_archive_empty")) }
+        items(entries.orEmpty(), key = { it.characterId + "/" + it.id }) { item ->
+            SettingsSectionCard {
+                SettingsRowBase(
+                    title = item.title.ifBlank { I18n.t("chat_untitled_conversation") },
+                    subtitle = (names[item.characterId] ?: item.characterId) + " · " +
+                        I18n.t("chat_stats_messages", item.messageCount),
+                    divider = false,
+                    trailing = {
+                        TextButton(enabled = !restoring, onClick = {
+                            restoring = true
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) {
+                                    runCatching { history.setArchived(item.characterId, item.id, false) }.isSuccess
+                                }
+                                if (ok) entries = entries.orEmpty() - item
+                                restoring = false
+                                Toast.makeText(context, I18n.t(if (ok) "chat_restored" else "chat_restore_failed"),
+                                    Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text(I18n.t("chat_restore")) }
+                    },
+                )
+            }
+        }
     }
 }
 

@@ -9,6 +9,7 @@ import com.bangdream.pet.I18n
 import com.bangdream.pet.loadBubbleEnabled
 import com.bangdream.pet.llm.ChatConversation
 import com.bangdream.pet.llm.ChatHistoryRepository
+import com.bangdream.pet.llm.ChatCompression
 import com.bangdream.pet.llm.ChatMessage
 import com.bangdream.pet.llm.CharacterPromptRepository
 import com.bangdream.pet.llm.LlmChatClient
@@ -71,8 +72,9 @@ class WallpaperChatEngine(private val context: Context) {
         val snapshot = history.loadSnapshot(characterId)
         val active = snapshot.activeConversation
         val now = System.currentTimeMillis()
-        val userMessage = ChatMessage(UUID.randomUUID().toString(), "user", userText, now)
-        val baseMessages = active?.messages.orEmpty()
+        val userMessage = ChatMessage(UUID.randomUUID().toString(), "user", userText, now,
+            timeZoneId = java.time.ZoneId.systemDefault().id)
+        val baseMessages = ChatCompression.requestMessages(active?.messages.orEmpty())
 
         val parser = AssistantReplyDecoder(prompt.allowedActionTags, display.multiPartReplies)
         val publisher = StreamDisplayPublisher(CoroutineScope(coroutineContext), display.sseBlockOutput, publish = onStreaming)
@@ -112,6 +114,7 @@ class WallpaperChatEngine(private val context: Context) {
                 parsed.text,
                 System.currentTimeMillis(),
                 segments = parsed.segments,
+                timeZoneId = java.time.ZoneId.systemDefault().id,
             )
             val base = active ?: ChatConversation(
                 id = UUID.randomUUID().toString(),
@@ -121,11 +124,16 @@ class WallpaperChatEngine(private val context: Context) {
                 updatedAt = System.currentTimeMillis(),
                 messages = emptyList(),
             )
-            val conversation = ChatBranchGraph.append(ChatBranchGraph.append(base, userMessage), assistantMessage)
-                .copy(updatedAt = System.currentTimeMillis())
+            fun appendReply(latest: ChatConversation) =
+                ChatBranchGraph.append(ChatBranchGraph.append(latest, userMessage, base.activeLeafId), assistantMessage)
+                    .copy(updatedAt = System.currentTimeMillis())
             withContext(Dispatchers.IO) {
-                history.saveConversation(conversation)
-                history.setActiveConversation(characterId, conversation.id)
+                if (active == null) {
+                    history.saveConversation(appendReply(base))
+                    history.setActiveConversation(characterId, base.id)
+                } else {
+                    history.updateConversation(characterId, active.id, ::appendReply)
+                }
             }
             if (parsed.segments.isNotEmpty()) {
                 if (loadBubbleEnabled(context)) WallpaperBubbleService.show(context, parsed.segments, display.multiPartIntervalMs)

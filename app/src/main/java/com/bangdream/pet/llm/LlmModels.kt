@@ -180,6 +180,8 @@ data class ChatMessage(
     /** Wire turns behind one visible reply, preserving continuation boundaries. */
     val requestHistory: List<ChatRequestTurn> = emptyList(),
     val continuationRoute: LlmReplyRoute? = null,
+    /** A checkpoint belongs only to paths through this reply. */
+    val recollection: Recollection? = null,
 )
 
 @Immutable

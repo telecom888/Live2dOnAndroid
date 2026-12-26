@@ -49,6 +49,9 @@ data class ChatUiState(
     val continuingReplyId: String? = null,
     val continuationFallback: ContinuationFallback? = null,
     val isGenerating: Boolean = false,
+    val isCompressing: Boolean = false,
+    val showRecollection: Boolean = false,
+    val compressionError: String? = null,
     val isHistoryLoading: Boolean = false,
     val error: String? = null,
     val revealingReplyId: String? = null,
@@ -134,14 +137,28 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun deleteConversation(characterId: String, conversationId: String) {
+    suspend fun exportConversation(characterId: String, conversationId: String, uri: android.net.Uri): Boolean =
+        runIoCatching {
+            requireNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt")).use {
+                history.exportConversation(characterId, conversationId, it)
+            }
+        }.isSuccess
+
+    fun archiveConversation(characterId: String, conversationId: String) =
+        removeFromList(characterId, conversationId, archive = true)
+
+    fun deleteConversation(characterId: String, conversationId: String) =
+        removeFromList(characterId, conversationId, archive = false)
+
+    private fun removeFromList(characterId: String, conversationId: String, archive: Boolean) {
         if (mutableState.value.characterId != characterId) return
         mutableState.value = mutableState.value.copy(isHistoryLoading = true, error = null)
         launchTransition {
             stopRequestAndJoin()
             val wasActive = mutableState.value.conversationId == conversationId
             val result = runIoCatching {
-                check(history.deleteConversation(characterId, conversationId))
+                if (archive) history.setArchived(characterId, conversationId, true)
+                else check(history.deleteConversation(characterId, conversationId))
                 val conversations = history.listConversations(characterId)
                 val replacement = if (wasActive) {
                     conversations.firstOrNull()?.let { history.loadConversation(characterId, it.id) }
@@ -151,7 +168,8 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 if (wasActive) history.setActiveConversation(characterId, replacement?.id)
                 conversations to replacement
             }.getOrElse {
-                mutableState.value = mutableState.value.copy(isHistoryLoading = false, error = ERROR_HISTORY_DELETE)
+                mutableState.value = mutableState.value.copy(isHistoryLoading = false,
+                    error = if (archive) ERROR_HISTORY_SAVE else ERROR_HISTORY_DELETE)
                 return@launchTransition
             }
             val (conversations, replacement) = result
@@ -160,6 +178,55 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 ChatStateTransitions.afterActiveDelete(characterId, conversations, replacement)
             } else {
                 mutableState.value.copy(conversations = conversations, isHistoryLoading = false)
+            }
+        }
+    }
+
+    fun dismissCompression() {
+        mutableState.value = mutableState.value.copy(showRecollection = false, compressionError = null)
+    }
+
+    fun compress(model: ModelChoice) {
+        val current = mutableState.value
+        val conversation = current.activeConversation ?: return
+        val end = ChatCompression.boundary(conversation.messages)
+        if (current.characterId != model.characterId || end < 0 || current.isHistoryLoading ||
+            current.isGenerating || requestJob?.isActive == true || !checkConfigured(current)) return
+        val targetId = conversation.messages[end].id
+        val settings = LlmSettings.load(getApplication())
+        cancelReplyPresentation()
+        mutableState.value = mutableState.value.copy(isCompressing = true, compressionError = null)
+        requestJob = viewModelScope.launch {
+            try {
+                val entry = withContext(Dispatchers.IO) {
+                    val persona = loadCharacterCustomPrompt(getApplication(), model.characterId)
+                        ?.takeIf(String::isNotBlank) ?: prompts.buildSystemPrompt(model).text
+                    ChatCompression.summarize(conversation.messages, model.characterName, persona, settings) {
+                        client.complete(settings, it)
+                    }
+                }
+                // Never write intermediate batches or apply a result to a different branch.
+                withContext(NonCancellable) {
+                    val saved = withContext(Dispatchers.IO) {
+                        history.updateConversation(model.characterId, conversation.id) { latest ->
+                            check(latest.activeLeafId == conversation.activeLeafId &&
+                                latest.messages.getOrNull(end)?.id == targetId)
+                            ChatBranchGraph.updateMessage(latest, targetId) { it.copy(recollection = entry) }
+                        } ?: error(ERROR_HISTORY_SAVE)
+                    }
+                    if (mutableState.value.conversationId == conversation.id) {
+                        mutableState.value = mutableState.value.copy(activeConversation = saved,
+                            messages = saved.messages, showRecollection = true)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                if (mutableState.value.conversationId == conversation.id) {
+                    mutableState.value = mutableState.value.copy(compressionError = llmFailureMessage(e, settings))
+                }
+            } finally {
+                mutableState.value = mutableState.value.copy(isCompressing = false)
             }
         }
     }
@@ -177,6 +244,9 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
             }
             mutableState.value = mutableState.value.copy(
                 conversations = conversations,
+                activeConversation = mutableState.value.activeConversation?.let {
+                    if (it.id == conversationId && title.isNotBlank()) it.copy(title = title.trim(), titleManual = true) else it
+                },
                 conversationTitle = if (mutableState.value.conversationId == conversationId) {
                     title.trim().takeIf(String::isNotBlank) ?: mutableState.value.conversationTitle
                 } else {
@@ -337,7 +407,6 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 val replacement = newMessage("user", content).copy(
                     images = images,
                     timeContextEnabled = includeTime,
-                    timeZoneId = if (includeTime) ZoneId.systemDefault().id else null,
                 )
                 val edited = history.updateConversation(conversation.characterId, conversation.id) {
                     ChatBranchGraph.append(it, replacement, original.parentId).copy(updatedAt = System.currentTimeMillis())
@@ -458,14 +527,13 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 ChatBranchGraph.append(baseConversation.copy(timeContextOverride = current.timeContextOverride), newMessage("user", input).copy(
                     images = images,
                     timeContextEnabled = includeTime,
-                    timeZoneId = if (includeTime) ZoneId.systemDefault().id else null,
                 ))
             } else {
                 ChatBranchGraph.normalized(baseConversation.copy(timeContextOverride = current.timeContextOverride))
             }
             val continuation = requestConversation.messages.lastOrNull()?.takeIf { it.id == continuationId }
             if (continuationId != null && (display.multiPartReplies || !ChatContinuation.canContinue(continuation))) return@launch
-            val messages = requestConversation.messages.map {
+            val messages = ChatCompression.requestMessages(requestConversation.messages).map {
                 if (it.id == continuationId) ChatContinuation.requestMessage(it) else it
             }
             val requestContext = RequestContext(
@@ -493,7 +561,7 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 mutableState.value = current.copy(
                     conversationId = conversationId,
                     conversationTitle = title,
-                    messages = messages,
+                    messages = requestConversation.messages,
                     activeConversation = requestConversation,
                     versionPositions = ChatBranchGraph.versions(requestConversation),
                     restoreReplyId = ChatStateTransitions.restoreReplyId(requestConversation),
@@ -506,7 +574,7 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
                 conversationId = conversationId,
                 conversationTitle = title,
                 conversations = saved.second,
-                messages = messages,
+                messages = saved.first.messages,
                 activeConversation = saved.first,
                 versionPositions = ChatBranchGraph.versions(saved.first),
                 restoreReplyId = ChatStateTransitions.restoreReplyId(saved.first),
@@ -797,6 +865,7 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
         role = role,
         content = content,
         timestamp = System.currentTimeMillis(),
+        timeZoneId = ZoneId.systemDefault().id,
     )
 
     private data class FailedRequest(
