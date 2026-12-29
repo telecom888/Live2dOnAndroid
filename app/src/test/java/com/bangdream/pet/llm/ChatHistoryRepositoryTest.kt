@@ -15,6 +15,23 @@ class ChatHistoryRepositoryTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
+    @Test fun importAcceptsLinearHistoryAndRejectsInvalidFilesWithoutWrites() {
+        val repository = ChatHistoryRepository(temporaryFolder.newFolder("imports"))
+        val messages = JSONArray().put(messageJson("m1", "user", "你好", 10L))
+        val payload = JSONObject().put("schemaVersion", 2).put("messages", messages)
+        val imported = repository.importConversation("ran", ("\uFEFF" + payload).byteInputStream())
+        assertEquals("你好", imported.messages.single().content)
+        val before = repository.listConversations("ran")
+        val invalid = listOf("{}", "[]", "bad", payload.toString() + "junk",
+            payload.put("schemaVersion", 99).toString(),
+            payload.put("schemaVersion", 5).put("nodes", messages).put("activeLeafId", "missing").toString(),
+            payload.put("activeLeafId", "m1").put("nodes", messages.put(messages.get(0))).toString())
+        invalid.forEach { json ->
+            assertTrue(runCatching { repository.importConversation("ran", json.byteInputStream()) }.isFailure)
+        }
+        assertEquals(before, repository.listConversations("ran"))
+    }
+
     @Test
     fun legacyHistoryMigratesOnceAndRemainsSelected() {
         val root = temporaryFolder.newFolder("chat_history")

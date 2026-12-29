@@ -79,6 +79,22 @@ class ChatCompressionTest {
         assertEquals(partial, ChatCompression.requestMessages(partial))
     }
 
+    @Test fun importCreatesIndependentCopiesWithBranchesAndDiaryInSelectedCharacter() {
+        val repo = ChatHistoryRepository(temp.root)
+        val alternative = ChatBranchGraph.append(base, answer.copy(id = "alternate"), "q")
+        val original = repo.saveConversation(ChatBranchGraph.select(alternative, "a"))
+        repo.setActiveConversation("tomori", "session")
+        val bytes = ByteArrayOutputStream().also { repo.exportConversation("tomori", "session", it) }.toByteArray()
+        val copy = repo.importConversation("tomori", bytes.inputStream())
+        val other = repo.importConversation("ran", bytes.inputStream())
+        val reopened = ChatHistoryRepository(temp.root)
+        assertNotEquals(original.id, copy.id)
+        assertEquals(2, reopened.listConversations("tomori").size)
+        assertEquals(original, reopened.loadSnapshot("tomori").activeConversation)
+        assertEquals(original.copy(id = other.id, characterId = "ran", updatedAt = other.updatedAt),
+            reopened.loadConversation("ran", other.id))
+    }
+
     @Test fun archiveAndRestoreKeepAllBranchesAndExportIdenticalJsonAcrossRestart() {
         val repo = ChatHistoryRepository(temp.root)
         val alternative = ChatBranchGraph.append(base, answer.copy(id = "alternate"), "q")

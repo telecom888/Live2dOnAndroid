@@ -2,6 +2,7 @@ package com.bangdream.pet.llm
 
 import android.content.Context
 import java.io.File
+import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -160,6 +161,46 @@ class ChatHistoryRepository internal constructor(
         file.inputStream().use { it.copyTo(output) }
     }
 
+    fun importConversation(characterId: String, input: InputStream): ChatConversation {
+        // Document providers may not report a size. Bound the read before building the JSON tree.
+        val text = input.bufferedReader().use { reader ->
+            val buffer = CharArray(8192)
+            buildString {
+                while (true) {
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    require(length + count <= MAX_IMPORT_CHARS)
+                    append(buffer, 0, count)
+                }
+            }
+        }
+        val tokens = org.json.JSONTokener(text.removePrefix("\uFEFF"))
+        val payload = tokens.nextValue() as JSONObject
+        require(tokens.nextClean() == '\u0000')
+        require(payload.optInt("schemaVersion", 2) in 2..SCHEMA_VERSION)
+        val nodes = payload.optJSONArray("nodes")
+        val items = nodes ?: payload.getJSONArray("messages")
+        require(items.length() > 0)
+        val ids = mutableSetOf<String>()
+        for (index in 0 until items.length()) {
+            val item = items.getJSONObject(index)
+            require(item.get("content") is String)
+            if (nodes != null) {
+                // Exported branches are stored in insertion order, parents before children.
+                require(!item.has("parentId") || item.getString("parentId") in ids)
+            }
+            val id = item.getString("id")
+            require(id.isNotBlank() && id != "__root__" && ids.add(id))
+        }
+        if (nodes != null) require(payload.getString("activeLeafId") in ids)
+        val now = System.currentTimeMillis()
+        val conversation = decodeConversation(payload, characterId, UUID.randomUUID().toString(), now)
+        require(conversation.nodes.all { message ->
+            message.role in CHAT_ROLES && message.requestHistory.all { it.role in CHAT_ROLES }
+        })
+        return saveConversation(conversation.copy(updatedAt = now))
+    }
+
     @Synchronized
     fun deleteConversation(characterId: String, conversationId: String): Boolean {
         val file = conversationFile(characterId, conversationId) ?: return false
@@ -251,6 +292,10 @@ class ChatHistoryRepository internal constructor(
         if (characterId != expectedCharacterId) return@runCatching null
         val id = payload.optString("id", file.nameWithoutExtension)
         if (!VALID_CONVERSATION_ID.matches(id) || id != file.nameWithoutExtension) return@runCatching null
+        decodeConversation(payload, characterId, id, file.lastModified().coerceAtLeast(0L))
+    }.getOrNull()
+
+    private fun decodeConversation(payload: JSONObject, characterId: String, id: String, fallbackTimestamp: Long): ChatConversation {
         val messages = parseMessages(payload.optJSONArray("messages") ?: JSONArray(), id)
         val nodes = payload.optJSONArray("nodes")?.let { parseMessages(it, id) }.orEmpty()
         val preferred = buildMap {
@@ -261,10 +306,9 @@ class ChatHistoryRepository internal constructor(
                 json.optString(key).takeIf(String::isNotBlank)?.let { put(key, it) }
             }
         }
-        val fallbackTimestamp = file.lastModified().takeIf { it > 0L } ?: 0L
         val createdAt = payload.optLong("createdAt", fallbackTimestamp)
         val updatedAt = payload.optLong("updatedAt", createdAt)
-        ChatBranchGraph.normalized(ChatConversation(
+        return ChatBranchGraph.normalized(ChatConversation(
             id = id,
             characterId = characterId,
             title = payload.optString("title").ifBlank { titleFromMessages(messages) },
@@ -279,7 +323,7 @@ class ChatHistoryRepository internal constructor(
             preferredChildIds = preferred,
             titleManual = payload.optBoolean("titleManual", payload.optString("title") != titleFromMessages(messages)),
         ))
-    }.getOrNull()
+    }
 
     private fun parseMessages(array: JSONArray, fallbackPrefix: String): List<ChatMessage> = buildList {
         for (index in 0 until array.length()) {
@@ -408,6 +452,8 @@ class ChatHistoryRepository internal constructor(
 
     companion object {
         private const val SCHEMA_VERSION = 5
+        private const val MAX_IMPORT_CHARS = 16_000_000
+        private val CHAT_ROLES = setOf("user", "assistant")
         private const val MAX_CACHED_SUMMARIES = 256
         private const val LEGACY_CONVERSATION_ID = "legacy"
         private const val TITLE_MAX_CODE_POINTS = 32

@@ -137,6 +137,20 @@ class Live2DChatViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    suspend fun importConversation(characterId: String, uri: android.net.Uri): Boolean {
+        val conversations = runIoCatching {
+            requireNotNull(getApplication<Application>().contentResolver.openInputStream(uri)).use {
+                history.importConversation(characterId, it)
+            }
+            history.listConversations(characterId)
+        }.getOrNull() ?: return false
+        val current = mutableState.value
+        if (current.characterId == characterId) {
+            mutableState.value = current.copy(conversations = conversations)
+        }
+        return true
+    }
+
     suspend fun exportConversation(characterId: String, conversationId: String, uri: android.net.Uri): Boolean =
         runIoCatching {
             requireNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt")).use {

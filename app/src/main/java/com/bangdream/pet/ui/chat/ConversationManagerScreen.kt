@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Compress
@@ -138,6 +139,23 @@ fun ConversationManagerScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var exportCharacter by rememberSaveable { mutableStateOf("") }
+    var importCharacter by rememberSaveable { mutableStateOf("") }
+    var importing by remember { mutableStateOf(false) }
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = importCharacter
+        importCharacter = ""
+        if (uri != null && target.isNotBlank()) {
+            importing = true
+            scope.launch {
+                try {
+                    val ok = viewModel.importConversation(target, uri)
+                    Toast.makeText(context, I18n.t(if (ok) "chat_import_done" else "chat_import_failed"), Toast.LENGTH_LONG).show()
+                } finally {
+                    importing = false
+                }
+            }
+        }
+    }
     var exportId by rememberSaveable { mutableStateOf("") }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null && exportId.isNotBlank()) {
@@ -220,6 +238,16 @@ fun ConversationManagerScreen(
                 character = character!!,
                 viewModel = viewModel,
                 onBack = { selectedCharacter = null },
+                importing = importing,
+                onImport = {
+                    importCharacter = character.characterId
+                    try {
+                        importPicker.launch(arrayOf("application/json", "text/json", "text/plain", "application/octet-stream"))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        importCharacter = ""
+                        Toast.makeText(context, I18n.t("chat_import_failed"), Toast.LENGTH_LONG).show()
+                    }
+                },
                 onExport = { conversation ->
                     exportCharacter = conversation.characterId
                     exportId = conversation.id
@@ -347,6 +375,8 @@ private fun ConversationListScreen(
     viewModel: Live2DChatViewModel,
     onBack: () -> Unit,
     onOpen: (String) -> Unit,
+    importing: Boolean,
+    onImport: () -> Unit,
     onExport: (ChatConversationSummary) -> Unit,
     onNew: () -> Unit,
     onCharacterSettings: () -> Unit = {},
@@ -403,6 +433,15 @@ private fun ConversationListScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(
+                enabled = !importing && !state.isHistoryLoading,
+                onClick = {
+                    filter = ""
+                    onImport()
+                },
+            ) {
+                Icon(Icons.Outlined.FileUpload, contentDescription = I18n.t("chat_import_json"))
+            }
             IconButton(onClick = onCharacterSettings) {
                 Icon(Icons.Outlined.Tune, contentDescription = I18n.t("chat_character_settings"))
             }
