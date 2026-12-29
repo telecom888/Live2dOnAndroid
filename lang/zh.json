@@ -483,6 +483,7 @@
   "chat_restored": "已恢复到原角色的对话列表",
   "chat_restore_failed": "恢复失败，归档仍保留",
   "chat_recollection": "角色的回忆",
+  "chat_compress_confirm": "确定压缩当前分支的对话吗？应用会将对话文字和发送时间发给当前模型生成日记，可能产生费用。原文会保留在本机。",
   "chat_compress": "压缩上下文",
   "chat_compress_hint": "当前模型会根据本分支的对话文字和发送时间写日记。再次压缩时会核对部分旧消息。原文保留在本机。",
   "chat_compress_empty": "有新的完整回复后即可压缩。",

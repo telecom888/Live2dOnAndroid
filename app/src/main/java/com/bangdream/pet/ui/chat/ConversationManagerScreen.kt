@@ -664,6 +664,9 @@ private fun ConversationDetailScreen(
     var scrollTarget by remember { mutableStateOf<String?>(null) }
     var renameDialog by remember { mutableStateOf(false) }
     var manage by remember(state.conversationId) { mutableStateOf(false) }
+    var confirmCompression by remember(state.conversationId, state.activeConversation?.activeLeafId) {
+        mutableStateOf(false)
+    }
     var showDiary by remember(state.conversationId) { mutableStateOf(false) }
     val diary = state.messages.lastOrNull { it.recollection != null }?.recollection
     var renameDraft by remember { mutableStateOf("") }
@@ -988,7 +991,7 @@ private fun ConversationDetailScreen(
                         text = { Text(I18n.t("chat_compress")) },
                         leadingIcon = { Icon(Icons.Outlined.Compress, null) },
                         enabled = canCompress && !state.isGenerating && llmSettings.isConfigured,
-                        onClick = { manage = false; viewModel.compress(character) },
+                        onClick = { manage = false; confirmCompression = true },
                     )
                     Text(
                         I18n.t(if (canCompress) "chat_compress_hint" else "chat_compress_empty"),
@@ -999,6 +1002,22 @@ private fun ConversationDetailScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { manage = false }) { Text(I18n.t("cancel")) } },
+        )
+    }
+    if (confirmCompression) {
+        AlertDialog(
+            onDismissRequest = { confirmCompression = false },
+            title = { Text(I18n.t("chat_compress")) },
+            text = { Text(I18n.t("chat_compress_confirm"), Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmCompression = false
+                    viewModel.compress(character)
+                }) { Text(I18n.t("confirm")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCompression = false }) { Text(I18n.t("cancel")) }
+            },
         )
     }
     if (state.isCompressing) {

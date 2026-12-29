@@ -483,6 +483,7 @@
   "chat_restored": "Restored to the character’s conversations",
   "chat_restore_failed": "Couldn’t restore. The archive is intact.",
   "chat_recollection": "Character’s memories",
+  "chat_compress_confirm": "Compress this branch? The app will send message text and timestamps to the current model to write a diary. Charges may apply. The original chat will stay on this device.",
   "chat_compress": "Compress context",
   "chat_compress_hint": "The model will write a diary using this branch’s text and timestamps. Later compressions may review selected older messages. The full chat stays on this device.",
   "chat_compress_empty": "Available after a new complete reply.",
